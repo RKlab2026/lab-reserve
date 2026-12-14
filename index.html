@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <!-- 拡大を禁止しない（maximum-scale / user-scalable は指定しない） -->
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="referrer" content="strict-origin-when-cross-origin">
+  <title>Lab Reserve | 装置予約</title>
+  <link rel="stylesheet" href="styles.css">
+  <script src="config.js"></script>
+  <script src="https://accounts.google.com/gsi/client" async></script>
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">本文へ移動</a>
+
+  <!-- ログイン画面 -->
+  <section id="loginScreen" class="login" hidden aria-labelledby="loginTitle">
+    <div class="login-card">
+      <p class="eyebrow">LABORATORY EQUIPMENT</p>
+      <h1 id="loginTitle">Lab Reserve · 装置予約</h1>
+      <p>登録された利用者だけが利用できます。研究室に登録した Google アカウントでログインしてください。</p>
+      <div id="gsiButton" class="gsi-button"></div>
+      <div id="demoLogin"></div>
+      <p id="loginMessage" class="login-message" role="alert"></p>
+      <p class="fine">ログインでは氏名・メールアドレス・Google アカウントの識別子だけを使います。Google カレンダーなどへのアクセス許可は求めません。</p>
+    </div>
+  </section>
+
+  <!-- 本体 -->
+  <div id="app" hidden>
+    <header class="topbar">
+      <button id="menuButton" class="menu-button" type="button" aria-controls="drawer" aria-expanded="false">
+        <span aria-hidden="true">☰</span> メニュー
+      </button>
+      <div class="brand"><span class="brand-main">Lab Reserve</span><span class="brand-sub">装置予約</span></div>
+      <div class="who">
+        <span id="whoName" class="who-name"></span>
+        <button id="logoutButton" type="button" class="ghost">ログアウト</button>
+      </div>
+    </header>
+    <div class="layout">
+      <nav id="sideNav" class="side-nav" aria-label="メインメニュー"></nav>
+      <main id="main" tabindex="-1">
+        <div id="status" class="status" role="status" aria-live="polite"></div>
+        <div id="page"></div>
+      </main>
+    </div>
+  </div>
+
+  <dialog id="drawer" class="drawer" aria-labelledby="drawerTitle">
+    <div class="drawer-head">
+      <h2 id="drawerTitle">メニュー</h2>
+      <button type="button" class="ghost" data-close-dialog>閉じる</button>
+    </div>
+    <nav id="drawerNav" aria-label="メインメニュー"></nav>
+  </dialog>
+
+  <dialog id="modal" class="modal" aria-labelledby="modalTitle">
+    <div class="modal-head">
+      <h2 id="modalTitle"></h2>
+      <button type="button" class="ghost close-x" data-close-dialog aria-label="閉じる">✕</button>
+    </div>
+    <div id="modalBody"></div>
+  </dialog>
+</body>
+</html>

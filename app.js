@@ -504,6 +504,28 @@
     rangeCache.set(key, { data, at: Date.now() });
     while (rangeCache.size > 40) rangeCache.delete(rangeCache.keys().next().value);
   }
+  /** 同じ条件で、より広い期間を読み込み済みなら、その中から切り出す（週・日表示は月の内容から作れる） */
+  function deriveRange(q) {
+    const s0 = Date.parse(q.range.start), e0 = Date.parse(q.range.end);
+    const fk = JSON.stringify(q.filter);
+    for (const [k, c] of rangeCache) {
+      let p;
+      try { p = JSON.parse(k); } catch (e) { continue; }
+      if (JSON.stringify(p.filter) !== fk || p.includeExternal !== q.includeExternal) continue;
+      if (Date.parse(p.range.start) > s0 || Date.parse(p.range.end) < e0 || c.data.truncated) continue;
+      const ov = x => Date.parse(x.start) < e0 && Date.parse(x.end) > s0;
+      const d = c.data;
+      return {
+        at: c.at,
+        data: {
+          items: d.items.filter(ov), truncated: false, total: d.items.filter(ov).length,
+          maintenance: (d.maintenance || []).filter(ov),
+          external: d.external ? Object.assign({}, d.external, { items: (d.external.items || []).filter(ov) }) : undefined,
+        },
+      };
+    }
+    return null;
+  }
   function invalidateViews() { rangeCache.clear(); listCache.clear(); store.del('lr_view'); }
   function applyRange(d) {
     S.cache.bookings = new Map(d.items.map(b => [b.id, b]));
@@ -522,11 +544,12 @@
         if (c && Date.now() - c.at < PREFETCH_KEEP_MS) continue;
         try { rememberRange(k, await api('queryBookings', q, undefined, { quiet: true })); } catch (e) { return; }
       }
+      await prefetchLists();
     }, 800);
   }
   async function loadCalendar(seq) {
     const view = S.view, anchor = S.anchor, q = rangeQuery(view, anchor), key = qkey(q);
-    const c = rangeCache.get(key);
+    const c = rangeCache.get(key) || deriveRange(q);
     if (c) { applyRange(c.data); drawCalendar(key); } else if (S.drawnKey !== key) $('viewArea').classList.add('stale');
     if (c && S.booting) return;
     if (c && Date.now() - c.at < FRESH_MS) { schedulePrefetch(view, anchor); return; }
@@ -748,10 +771,7 @@
   async function loadList(seq) {
     S.rerender = null;
     const hasPeriod = !!(S.filter.from || S.filter.to);
-    const q = {
-      filter: filterPayload(), page: S.page, pageSize: 20, order: S.view === 'equip' ? 'equipment' : 'start',
-      upcoming: !hasPeriod && S.listScope === 'upcoming', desc: !hasPeriod && S.listScope === 'all',
-    };
+    const q = listQuery(S.view, S.page);
     const key = qkey(q), c = listCache.get(key);
     if (c) drawList(c.data, hasPeriod); else $('viewArea').classList.add('stale');
     if (c && Date.now() - c.at < FRESH_MS) return;
@@ -759,6 +779,21 @@
     listCache.set(key, { data: d, at: Date.now() });
     if (seq !== S.loadSeq) return;
     if (!c || JSON.stringify(c.data) !== JSON.stringify(d)) drawList(d, hasPeriod);
+  }
+  function listQuery(view, page) {
+    const hasPeriod = !!(S.filter.from || S.filter.to);
+    return {
+      filter: filterPayload(), page, pageSize: 20, order: view === 'equip' ? 'equipment' : 'start',
+      upcoming: !hasPeriod && S.listScope === 'upcoming', desc: !hasPeriod && S.listScope === 'all',
+    };
+  }
+  async function prefetchLists() {
+    for (const v of ['list', 'equip']) {
+      if (S.tab !== 'bookings' || document.hidden) return;
+      const q = listQuery(v, 0), k = qkey(q), c = listCache.get(k);
+      if (c && Date.now() - c.at < PREFETCH_KEEP_MS) continue;
+      try { listCache.set(k, { data: await api('queryBookings', q, undefined, { quiet: true }), at: Date.now() }); } catch (e) { return; }
+    }
   }
   function drawList(d, hasPeriod) {
     $('viewArea').classList.remove('stale');

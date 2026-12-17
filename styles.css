@@ -213,3 +213,11 @@ dialog::backdrop { background: #0f2a2470; }
   .modal { width: calc(100% - 12px); max-height: calc(100dvh - 12px); }
 }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; scroll-behavior: auto !important; } }
+
+/* 通信中の表示（画面上端の帯） */
+html.loading::before { content: ""; position: fixed; top: 0; left: 0; right: 0; height: 3px; z-index: 1000;
+  background: linear-gradient(90deg, transparent, #c97b12, #176d59, transparent); background-size: 50% 100%; background-repeat: no-repeat;
+  animation: lr-loading 1.1s linear infinite; }
+@keyframes lr-loading { from { background-position: -50% 0; } to { background-position: 150% 0; } }
+@media (prefers-reduced-motion: reduce) { html.loading::before { animation: none; background: #c97b12; opacity: .6; } }
+#viewArea.stale { opacity: .45; pointer-events: none; transition: opacity .15s .15s; }

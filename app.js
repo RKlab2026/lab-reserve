@@ -79,9 +79,15 @@
     const h = [...b].map(x => x.toString(16).padStart(2, '0')).join('');
     return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
   }
-  async function api(action, payload, requestId) {
+  let pending = 0;
+  function busy(delta) { pending += delta; document.documentElement.classList.toggle('loading', pending > 0); }
+  const SIDE_EFFECTS = new Set(['syncBooking', 'checkSync']);
+  async function api(action, payload, requestId, opts) {
     const body = JSON.stringify({ action, session: S.session, payload: payload || {}, requestId });
+    const quiet = opts && opts.quiet;
+    const t0 = performance.now();
     let json;
+    if (!quiet) busy(1);
     try {
       if (DEMO) {
         await sleep(80);
@@ -95,7 +101,14 @@
       }
     } catch (e) {
       throw new ApiError({ code: 'NETWORK', message: 'サーバーからの応答を確認できませんでした。通信状態を確認してください。' });
+    } finally {
+      if (!quiet) busy(-1);
     }
+    if (json && typeof json.ms === 'number') {
+      // 開発者ツールのコンソールで確認できる（サーバー処理時間と、通信を含む合計時間）
+      console.info(`[Lab Reserve] ${action}${quiet ? '（先読み）' : ''}: サーバー処理 ${json.ms} ms / 合計 ${Math.round(performance.now() - t0)} ms`);
+    }
+    if (json && json.ok && (requestId || SIDE_EFFECTS.has(action))) invalidateViews();
     if (!json || !json.ok) {
       const err = new ApiError((json && json.error) || {});
       if (err.code === 'AUTH_REQUIRED' && action !== 'login') sessionExpired(err.message);
@@ -105,13 +118,24 @@
   }
 
   /* ================= ログイン ================= */
+  /*
+   * ブラウザへの保存（localStorage）：ログイン状態（最長6時間）と、すぐ表示するための前回の内容。
+   * ログアウト・期限切れ・別の人のログインで消去する。共用PCでは使用後にログアウトすること。
+   */
+  const store = {
+    get(k) { try { return JSON.parse(localStorage.getItem(k) || 'null'); } catch (e) { return null; } },
+    set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { /* 容量不足などは無視 */ } },
+    del(k) { try { localStorage.removeItem(k); } catch (e) { /* noop */ } },
+  };
   function saveSession(d) {
     S.session = d.session;
-    try { sessionStorage.setItem('lr_session', JSON.stringify({ session: d.session, expiresAt: d.expiresAt })); } catch (e) { /* 保存できなくても続行 */ }
+    store.set('lr_session', { session: d.session, expiresAt: d.expiresAt });
   }
   function clearSession() {
     S.session = null;
-    try { sessionStorage.removeItem('lr_session'); } catch (e) { /* noop */ }
+    ['lr_session', 'lr_boot', 'lr_view'].forEach(k => store.del(k));
+    try { sessionStorage.removeItem('lr_session'); } catch (e) { /* 旧版の保存場所 */ }
+    rangeCache.clear(); listCache.clear();
   }
   function sessionExpired(msg) {
     clearSession();
@@ -171,21 +195,47 @@
   }
 
   /* ================= 起動・メニュー ================= */
-  async function start() {
-    const d = await api('bootstrap', {});
-    applyBootstrap(d);
-    if (!S.anchor) S.anchor = today();
+  function showApp() {
     $('loginScreen').hidden = true;
     $('app').hidden = false;
     $('whoName').textContent = S.me.name + (S.me.isAdmin ? '（システム管理者）' : '');
-    renderNav();
-    renderPage();
+  }
+  async function start() {
+    if (!S.anchor) S.anchor = today();
+    const cached = store.get('lr_boot');
+    const shown = !!(cached && cached.session === S.session && cached.data);
+    if (shown) {
+      applyBootstrap(cached.data);
+      const v = store.get('lr_view');
+      if (v && v.session === S.session) rangeCache.set(v.key, { data: v.data, at: 0 });
+      showApp(); renderNav(); renderPage();
+    }
+    const q = S.tab === 'bookings' && CAL_VIEWS[S.view] ? rangeQuery(S.view, S.anchor) : null;
+    let d;
+    try {
+      d = await api('bootstrap', q ? { query: q } : {});
+    } catch (e) {
+      if (shown && e.code !== 'AUTH_REQUIRED') { setStatus('最新の情報を取得できませんでした（前回の内容を表示しています）：' + e.message, 'warn'); return; }
+      throw e;
+    }
+    const view = d.view;
+    delete d.view;
+    applyBootstrap(d);
+    store.set('lr_boot', { session: S.session, data: d });
+    if (q && view) { rememberRange(qkey(q), view); store.set('lr_view', { session: S.session, key: qkey(q), data: view }); }
+    showApp(); renderNav();
+    if (!shown || S.tab !== 'bookings') renderPage(); else loadView();
   }
   function applyBootstrap(d) {
     S.me = d.me; S.config = d.config;
     S.m = { buildings: d.buildings, rooms: d.rooms, equipment: d.equipment, users: d.users };
   }
-  async function refreshMasters() { applyBootstrap(await api('bootstrap', {})); renderNav(); }
+  async function refreshMasters() {
+    const d = await api('bootstrap', {});
+    applyBootstrap(d);
+    store.set('lr_boot', { session: S.session, data: d });
+    renderNav();
+  }
 
   function navItems() {
     const items = [['bookings', '予約'], ['equipment', '装置・連絡事項'], ['maintenance', 'メンテナンス']];
@@ -406,26 +456,104 @@
     }
     area.setAttribute('aria-busy', 'true');
     try {
-      const fn = { month: loadMonth, week: loadWeek, day: loadDay, list: loadList, equip: loadList }[S.view] || loadMonth;
+      const fn = CAL_VIEWS[S.view] ? loadCalendar : loadList;
       await fn(seq);
     } catch (e) {
       if (seq !== S.loadSeq) return;
+      area.classList.remove('stale');
       area.innerHTML = `<div class="card"><p>${esc(e.message)}</p><button type="button" data-act="reload">再読み込み</button></div>`;
     } finally {
       if (seq === S.loadSeq) area.removeAttribute('aria-busy');
     }
   }
 
-  async function fetchRange(startKey, endKey) {
-    const range = { start: iso(zoned(startKey)), end: iso(zoned(endKey)) };
-    const ext = S.config.calendarEnabled && S.showExternal
-      ? api('readCalendar', range).catch(e => ({ items: [], error: e.message }))
-      : Promise.resolve({ items: [] });
-    const [q, x] = await Promise.all([api('queryBookings', { filter: filterPayload(), range }), ext]);
-    S.cache.bookings = new Map(q.items.map(b => [b.id, b]));
-    S.cache.maint = q.maintenance || [];
-    S.cache.ext = x.items || [];
-    return { q, x };
+  /* ---------- 表示データのキャッシュ ---------- */
+  const CAL_VIEWS = { month: true, week: true, day: true };
+  const FRESH_MS = 20000;            // この時間内に取得した内容は問い合わせずに使う
+  const PREFETCH_KEEP_MS = 5 * 60000; // 先読みした内容を使う期間（表示後に裏で最新化）
+  const rangeCache = new Map();
+  const listCache = new Map();
+  const qkey = q => JSON.stringify(q);
+  function monthGrid(anchor) {
+    const ym = anchor.slice(0, 7), first = ym + '-01';
+    const [y, m] = ym.split('-').map(Number);
+    const dim = new Date(Date.UTC(y, m, 0)).getUTCDate();
+    const gridStart = addDays(first, -wdOf(first));
+    const weeks = Math.ceil((wdOf(first) + dim) / 7);
+    return { ym, gridStart, weeks, gridEnd: addDays(gridStart, weeks * 7) };
+  }
+  function rangeKeys(view, anchor) {
+    if (view === 'month') { const g = monthGrid(anchor); return [g.gridStart, g.gridEnd]; }
+    if (view === 'week') { const ws = addDays(anchor, -wdOf(anchor)); return [ws, addDays(ws, 7)]; }
+    return [anchor, addDays(anchor, 1)];
+  }
+  function rangeQuery(view, anchor) {
+    const [a, b] = rangeKeys(view, anchor);
+    return { filter: filterPayload(), range: { start: iso(zoned(a)), end: iso(zoned(b)) }, includeExternal: S.showExternal };
+  }
+  function neighbors(view, anchor) {
+    if (view === 'month') { const [y, m] = anchor.split('-').map(Number); return [1, -1].map(d => new Date(Date.UTC(y, m - 1 + d, 1)).toISOString().slice(0, 10)); }
+    const step = view === 'week' ? 7 : 1;
+    return [step, -step].map(d => addDays(anchor, d));
+  }
+  function rememberRange(key, data) {
+    rangeCache.delete(key);
+    rangeCache.set(key, { data, at: Date.now() });
+    while (rangeCache.size > 40) rangeCache.delete(rangeCache.keys().next().value);
+  }
+  function invalidateViews() { rangeCache.clear(); listCache.clear(); store.del('lr_view'); }
+  function applyRange(d) {
+    S.cache.bookings = new Map(d.items.map(b => [b.id, b]));
+    S.cache.maint = d.maintenance || [];
+    S.cache.ext = (d.external && d.external.items) || [];
+    S.cache.extInfo = d.external || null;
+    S.cache.truncated = !!d.truncated;
+  }
+  let prefetchTimer = null;
+  function schedulePrefetch(view, anchor) {
+    clearTimeout(prefetchTimer);
+    prefetchTimer = setTimeout(async () => {
+      for (const a of neighbors(view, anchor)) {
+        if (S.view !== view || S.tab !== 'bookings' || document.hidden) return;
+        const q = rangeQuery(view, a), k = qkey(q), c = rangeCache.get(k);
+        if (c && Date.now() - c.at < PREFETCH_KEEP_MS) continue;
+        try { rememberRange(k, await api('queryBookings', q, undefined, { quiet: true })); } catch (e) { return; }
+      }
+    }, 800);
+  }
+  async function loadCalendar(seq) {
+    const view = S.view, anchor = S.anchor, q = rangeQuery(view, anchor), key = qkey(q);
+    const c = rangeCache.get(key);
+    if (c) { applyRange(c.data); drawCalendar(key); } else if (S.drawnKey !== key) $('viewArea').classList.add('stale');
+    if (c && Date.now() - c.at < FRESH_MS) { schedulePrefetch(view, anchor); return; }
+    let d;
+    try {
+      d = await api('queryBookings', q);
+    } catch (e) {
+      if (c && seq === S.loadSeq) { setStatus('最新の情報を取得できませんでした（前回の内容を表示しています）：' + e.message, 'warn'); return; }
+      throw e;
+    }
+    rememberRange(key, d);
+    if (seq !== S.loadSeq) return;
+    if (!c || JSON.stringify(c.data) !== JSON.stringify(d)) { applyRange(d); drawCalendar(key); }
+    store.set('lr_view', { session: S.session, key, data: d });
+    schedulePrefetch(view, anchor);
+  }
+  function drawCalendar(key) {
+    $('viewArea').classList.remove('stale');
+    const draw = { month: drawMonth, week: drawWeek, day: drawDay }[S.view];
+    S.rerender = () => draw(key);
+    S.rerender();
+  }
+  /** 同じ表示の描き直しでは、スクロール位置を保つ */
+  function keepScroll(key, render) {
+    const prev = $('tlScroll');
+    const keep = prev && S.drawnKey === key ? { t: prev.scrollTop, l: prev.scrollLeft } : null;
+    render();
+    S.drawnKey = key;
+    const w = $('tlScroll');
+    if (!w) return;
+    if (keep) { w.scrollTop = keep.t; w.scrollLeft = keep.l; } else scrollToMorning(w);
   }
   function entriesForDay(key) {
     const s = zoned(key), e = zoned(addDays(key, 1));
@@ -462,19 +590,8 @@
   const entryClass = en => (en.kind === 'm' ? ' maint' : en.kind === 'x' ? ' ext' : '') + (en.kind === 'b' && en.x.cancelled ? ' cancelled' : '') + (en.kind === 'b' && en.x.mine ? ' mine' : '');
 
   /* ---------- 月 ---------- */
-  async function loadMonth(seq) {
-    const ym = S.anchor.slice(0, 7), first = ym + '-01';
-    const [y, m] = ym.split('-').map(Number);
-    const dim = new Date(Date.UTC(y, m, 0)).getUTCDate();
-    const gridStart = addDays(first, -wdOf(first));
-    const weeks = Math.ceil((wdOf(first) + dim) / 7);
-    const gridEnd = addDays(gridStart, weeks * 7);
-    const { q, x } = await fetchRange(gridStart, gridEnd);
-    if (seq !== S.loadSeq) return;
-    S.rerender = () => drawMonth(ym, gridStart, weeks, q, x);
-    S.rerender();
-  }
-  function drawMonth(ym, gridStart, weeks, q, x) {
+  function drawMonth(key) {
+    const { ym, gridStart, weeks } = monthGrid(S.anchor);
     const [y, m] = ym.split('-').map(Number);
     const max = mobile() ? 2 : 3, t = today();
     let cells = WD.map((w, i) => `<div class="wd${i === 0 ? ' sun' : i === 6 ? ' sat' : ''}" aria-hidden="true">${w}</div>`).join('');
@@ -493,11 +610,12 @@
       cells += h + '</div>';
     }
     $('viewArea').innerHTML = calHead(`${y}年${m}月`, [['前月', 'shift', -1], ['今月', 'shift', 0], ['翌月', 'shift', 1]],
-      `<input type="month" id="monthPick" value="${ym}" aria-label="表示する月">`) + legend(x) +
-      (q.truncated ? '<p class="status warn">件数が多いため一部のみ表示しています。条件で絞り込んでください。</p>' : '') +
+      `<input type="month" id="monthPick" value="${ym}" aria-label="表示する月">`) + legend(S.cache.extInfo) +
+      (S.cache.truncated ? '<p class="status warn">件数が多いため一部のみ表示しています。条件で絞り込んでください。</p>' : '') +
       `<div class="month" role="grid" aria-label="${y}年${m}月の予約">${cells}</div>` +
       '<p class="muted">日付や予定を押すと、省略されていない詳細を表示します。</p>';
     $('monthPick').addEventListener('change', e => { if (/^\d{4}-\d{2}$/.test(e.target.value)) { S.anchor = e.target.value + '-01'; loadView(); } });
+    S.drawnKey = key;
   }
 
   function openDay(key) {
@@ -562,10 +680,8 @@
     if (col) wrap.scrollTop = col.offsetHeight / 24 * 8;
   }
 
-  async function loadWeek(seq) {
+  function drawWeek(key) {
     const ws = addDays(S.anchor, -wdOf(S.anchor));
-    const { q, x } = await fetchRange(ws, addDays(ws, 7));
-    if (seq !== S.loadSeq) return;
     const days = Array.from({ length: 7 }, (_, i) => addDays(ws, i));
     const t = today();
     let grid = `<div class="tl" style="grid-template-columns:${mobile() ? 30 : 46}px repeat(7, minmax(0, 1fr))">`;
@@ -577,18 +693,17 @@
     grid += hoursCol();
     grid += days.map(k => `<div class="tl-col">${nowLine(k)}${layout(entriesForDay(k), k).map(g => tlEvent(g, 'week')).join('')}</div>`).join('');
     grid += '</div>';
+    keepScroll(key, () => {
     $('viewArea').innerHTML = calHead(`${fmtDay(ws, true)} – ${fmtDay(addDays(ws, 6))}`, [['前週', 'shift', -7], ['今週', 'shift', 0], ['翌週', 'shift', 7]],
-      `<input type="date" id="datePick" value="${S.anchor}" aria-label="表示する日">`) + legend(x) +
-      (q.truncated ? '<p class="status warn">件数が多いため一部のみ表示しています。</p>' : '') +
+      `<input type="date" id="datePick" value="${S.anchor}" aria-label="表示する日">`) + legend(S.cache.extInfo) +
+      (S.cache.truncated ? '<p class="status warn">件数が多いため一部のみ表示しています。</p>' : '') +
       `<div class="tl-scroll" id="tlScroll">${grid}</div><p class="muted">${tzLabel()}・0〜24時。重なる予約は横に並べて表示します。日付を押すと日・装置別表示に切り替わります。${!S.filter.equipmentId ? '装置で絞り込むと見やすくなります。' : ''}</p>`;
     bindDatePick();
-    scrollToMorning($('tlScroll'));
+    });
   }
 
-  async function loadDay(seq) {
+  function drawDay(key) {
     const k = S.anchor;
-    const { q, x } = await fetchRange(k, addDays(k, 1));
-    if (seq !== S.loadSeq) return;
     const f = S.filter;
     const cols = filteredEquipment(f).filter(e => !f.equipmentId || e.id === f.equipmentId)
       .sort((a, b) => placeName(a).localeCompare(placeName(b), 'ja') || a.name.localeCompare(b.name, 'ja'))
@@ -612,12 +727,13 @@
     grid += cols.map(c => `<div class="tl-col">${nowLine(k)}${layout(ens.filter(en => en.kind !== 'x' && en.x.equipmentId === c.id), k).map(g => tlEvent(g, 'day')).join('')}</div>`).join('');
     grid += '</div>';
     const cnt = ens.filter(en => en.kind === 'b').length;
+    keepScroll(key, () => {
     $('viewArea').innerHTML = calHead(`${fmtDay(k, true)}${k === t ? '（今日）' : ''} · 装置別`, [['前日', 'shift', -1], ['今日', 'shift', 0], ['翌日', 'shift', 1]],
-      `<input type="date" id="datePick" value="${k}" aria-label="表示する日">`) + legend(x) +
+      `<input type="date" id="datePick" value="${k}" aria-label="表示する日">`) + legend(S.cache.extInfo) +
       (cols.length ? `<div class="tl-scroll" id="tlScroll">${grid}</div>` : '<p class="empty">表示できる装置がありません。建物・部屋・装置の絞り込みを確認してください。</p>') +
       `<p class="muted">予約 ${cnt} 件 · ${tzLabel()}・0〜24時。装置名を押すとその装置・日付で新規予約できます。装置が多いときは左右にスクロールできます（時刻の列は固定）。</p>`;
     bindDatePick();
-    if (cols.length) scrollToMorning($('tlScroll'));
+    });
   }
   function bindDatePick() {
     const el = $('datePick');
@@ -626,12 +742,23 @@
 
   /* ---------- 一覧・装置ごと ---------- */
   async function loadList(seq) {
-    const hasPeriod = S.filter.from || S.filter.to;
-    const d = await api('queryBookings', {
+    S.rerender = null;
+    const hasPeriod = !!(S.filter.from || S.filter.to);
+    const q = {
       filter: filterPayload(), page: S.page, pageSize: 20, order: S.view === 'equip' ? 'equipment' : 'start',
       upcoming: !hasPeriod && S.listScope === 'upcoming', desc: !hasPeriod && S.listScope === 'all',
-    });
+    };
+    const key = qkey(q), c = listCache.get(key);
+    if (c) drawList(c.data, hasPeriod); else $('viewArea').classList.add('stale');
+    if (c && Date.now() - c.at < FRESH_MS) return;
+    const d = await api('queryBookings', q);
+    listCache.set(key, { data: d, at: Date.now() });
     if (seq !== S.loadSeq) return;
+    if (!c || JSON.stringify(c.data) !== JSON.stringify(d)) drawList(d, hasPeriod);
+  }
+  function drawList(d, hasPeriod) {
+    $('viewArea').classList.remove('stale');
+    S.drawnKey = null;
     S.cache.bookings = new Map(d.items.map(b => [b.id, b]));
     S.page = d.page;
     let body = '', prev = null;
@@ -757,10 +884,18 @@
       const payload = { booking: { equipmentId: sel.value, start: s, end: e, note: form.elements.note.value } };
       if (b) { payload.booking.id = b.id; payload.booking.rev = b.rev; }
       submitWrite(form, 'saveBooking', payload, async d => {
+        showUpdated(d.booking);
         setStatus(d.unchanged ? '変更はありませんでした。' : '予約を保存しました。' + (S.config.calendarEnabled && d.booking.calState !== 'none' ? '（Google カレンダーは「Google へ反映」で更新されます）' : ''));
         if (S.tab === 'bookings') loadView(); else renderPage();
       });
     });
+  }
+
+  /** 保存・取消の結果を、サーバーからの再読み込みを待たずに表示へ反映 */
+  function showUpdated(b) {
+    if (!b || S.tab !== 'bookings') return;
+    S.cache.bookings.set(b.id, b);
+    if (S.rerender) S.rerender();
   }
 
   async function doCancel(b) {
@@ -769,6 +904,7 @@
     try {
       const d = await api('cancelBooking', { id: b.id, rev: b.rev }, newRequestId());
       closeModal();
+      showUpdated(d.booking);
       setStatus('予約を取り消しました。');
       if (S.tab === 'bookings') loadView(); else renderPage();
       if (S.config.calendarEnabled && d.booking.calState === 'outdated') setStatus('予約を取り消しました。Google カレンダーに予定が残っています。予約の詳細から「Google から削除」を押してください。', 'warn');
@@ -784,7 +920,7 @@
     openModal('Google カレンダー', '<p>処理しています…</p>');
     try {
       const d = await api(action, { id: b.id, rev: b.rev });
-      S.cache.bookings.set(d.booking.id, d.booking);
+      showUpdated(d.booking);
       const kind = ['failed', 'unknown'].indexOf(d.result) >= 0 ? 'error' : d.result === 'outdated' ? 'warn' : '';
       setStatus(d.message + (d.google ? `\nGoogle 上の予定：${d.google.summary}（${fmtRange(d.google.start, d.google.end)}）` : ''), kind);
       openBookingDetail(d.booking);
@@ -1189,10 +1325,14 @@
   /* ================= 起動 ================= */
   (async function boot() {
     let saved = null;
-    try { saved = JSON.parse(sessionStorage.getItem('lr_session') || 'null'); } catch (e) { saved = null; }
+    saved = store.get('lr_session');
+    if (!saved) { try { saved = JSON.parse(sessionStorage.getItem('lr_session') || 'null'); } catch (e) { saved = null; } }
     if (saved && saved.session && Date.parse(saved.expiresAt) > Date.now()) {
       S.session = saved.session;
-      try { await start(); return; } catch (e) { clearSession(); }
+      try { await start(); return; } catch (e) {
+        if (e.code === 'NETWORK') { showLogin(e.message + ' 再読み込みしてください。', false); return; }
+        clearSession();
+      }
     }
     showLogin('', true);
   })();

@@ -205,6 +205,7 @@
     const cached = store.get('lr_boot');
     const shown = !!(cached && cached.session === S.session && cached.data);
     if (shown) {
+      S.booting = true; // 起動時の最新化は bootstrap の1回にまとめる（表示側からは問い合わせない）
       applyBootstrap(cached.data);
       const v = store.get('lr_view');
       if (v && v.session === S.session) rangeCache.set(v.key, { data: v.data, at: 0 });
@@ -215,9 +216,11 @@
     try {
       d = await api('bootstrap', q ? { query: q } : {});
     } catch (e) {
+      S.booting = false;
       if (shown && e.code !== 'AUTH_REQUIRED') { setStatus('最新の情報を取得できませんでした（前回の内容を表示しています）：' + e.message, 'warn'); return; }
       throw e;
     }
+    S.booting = false;
     const view = d.view;
     delete d.view;
     applyBootstrap(d);
@@ -525,6 +528,7 @@
     const view = S.view, anchor = S.anchor, q = rangeQuery(view, anchor), key = qkey(q);
     const c = rangeCache.get(key);
     if (c) { applyRange(c.data); drawCalendar(key); } else if (S.drawnKey !== key) $('viewArea').classList.add('stale');
+    if (c && S.booting) return;
     if (c && Date.now() - c.at < FRESH_MS) { schedulePrefetch(view, anchor); return; }
     let d;
     try {
@@ -1337,5 +1341,5 @@
     showLogin('', true);
   })();
 
-  window.LabReserveApp = { state: S, zoned, keyOf, fmtRange }; // テスト用
+  window.LabReserveApp = { state: S, zoned, keyOf, fmtRange, start }; // テスト用
 })();
